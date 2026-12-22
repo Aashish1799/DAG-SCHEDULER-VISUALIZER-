@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DAG Scheduler Visualizer</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 20px; font-family: system-ui, sans-serif; background: #f1f5f9; color: #0f172a; }
+  h1 { margin: 0 0 14px; font-size: 22px; }
+  .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 14px; margin-bottom: 14px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input { padding: 9px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; width: 150px; }
+  button { padding: 9px 16px; border: 0; border-radius: 8px; background: #4f46e5; color: #fff; font-size: 14px; cursor: pointer; }
+  button.alt { background: #e2e8f0; color: #0f172a; }
+  button.del { background: #fee2e2; color: #b91c1c; }
+  button:disabled { opacity: .45; cursor: default; }
+  #msg { min-height: 18px; margin-top: 8px; font-size: 13px; color: #b91c1c; }
+  #edges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .chip { background: #eef2ff; border-radius: 20px; padding: 4px 6px 4px 12px; font-size: 13px; }
+  .chip button { padding: 0 7px; background: transparent; color: #b91c1c; font-size: 16px; }
+  #graph { overflow: auto; min-height: 300px; text-align: center; }
+  #graph svg { height: auto; max-width: 100%; }
+  .edge { cursor: pointer; }
+  .edge:hover path.line { stroke: #dc2626; stroke-width: 3; }
+  #empty { color: #64748b; padding-top: 120px; }
+</style>
+</head>
+<body>
+<h1>DAG Scheduler Visualizer</h1>
+
+<div class="card">
+  <form id="form" class="row">
+    <input id="from" placeholder="From node" maxlength="18" autocomplete="off" list="names">
+    <span>&rarr;</span>
+    <input id="to" placeholder="To node" maxlength="18" autocomplete="off" list="names">
+    <button type="submit">Add</button>
+    <button type="button" class="del" id="remove">Remove</button>
+    <button type="button" class="alt" id="sample">Load example</button>
+    <button type="button" class="alt" id="clear">Clear</button>
+    <button type="button" id="download">Download PNG</button>
+  </form>
+  <datalist id="names"></datalist>
+  <div id="msg"></div>
+  <div id="edges"></div>
+</div>
+
+<div class="card" id="graph"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const NS = 'http://www.w3.org/2000/svg';
+const COLORS = ['#4f46e5', '#0891b2', '#059669', '#d97706', '#db2777', '#7c3aed'];
+let edges = [];   // [from, to]
+
+function el(tag, attrs, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+// Returns a path start -> goal if one exists (used for cycle detection)
+function findPath(start, goal, seen = new Set()) {
+  if (start === goal) return [goal];
+  seen.add(start);
+  for (const [a, b] of edges) {
+    if (a !== start || seen.has(b)) continue;
+    const p = findPath(b, goal, seen);
+    if (p) return [start, ...p];
+  }
+  return null;
+}
+
+const indexOfEdge = (a, b) => edges.findIndex(e => e[0] === a && e[1] === b);
+
+function addEdge(a, b) {
+  if (!a || !b) return 'Enter both From and To.';
+  if (a === b) return 'A node cannot depend on itself.';
+  if (indexOfEdge(a, b) >= 0) return 'That edge already exists.';
+  const p = findPath(b, a);
+  if (p) return 'Not added, it creates a cycle: ' + [a, ...p].join(' → ');
+  edges.push([a, b]);
+  return '';
+}
+
+// ---------- Layered layout ----------
+function layout() {
+  const nodes = new Map();
+  const get = id => {
+    if (!nodes.has(id)) nodes.set(id, { id, name: id, layer: 0, inn: [], out: [], deg: 0 });
+    return nodes.get(id);
+  };
+  edges.forEach(([a, b]) => { get(a).out.push(get(b)); get(b).deg++; });
+
+  // Stage = longest path from a source (topological order)
+  const queue = [...nodes.values()].filter(n => !n.deg);
+  for (let i = 0; i < queue.length; i++) {
+    for (const m of queue[i].out) {
+      m.layer = Math.max(m.layer, queue[i].layer + 1);
+      if (--m.deg === 0) queue.push(m);
+    }
+  }
+
+  const layers = [];
+  const place = n => (layers[n.layer] = layers[n.layer] || []).push(n);
+  queue.forEach(place);
+
+  // Long edges get invisible waypoints so they don't run through nodes
+  const chains = edges.map(([a, b]) => {
+    const chain = [nodes.get(a)];
+    for (let l = chain[0].layer + 1; l < nodes.get(b).layer; l++) {
+      const d = { dummy: true, layer: l, inn: [] };
+      place(d);
+      chain.push(d);
+    }
+    chain.push(nodes.get(b));
+    for (let i = 1; i < chain.length; i++) chain[i].inn.push(chain[i - 1]);
+    return { a, b, chain };
+  });
+
+  // Reorder each stage by neighbour position to reduce edge crossings
+  const next = new Map();
+  chains.forEach(({ chain }) => {
+    for (let i = 0; i < chain.length - 1; i++) {
+      if (!next.has(chain[i])) next.set(chain[i], []);
+      next.get(chain[i]).push(chain[i + 1]);
+    }
+  });
+  const index = () => layers.forEach(l => l.forEach((n, i) => n.pos = i - (l.length - 1) / 2));
+  const crossings = () => {
+    index();
+    let count = 0;
+    for (const l of layers) {
+      const seg = l.flatMap(n => (next.get(n) || []).map(m => [n.pos, m.pos]));
+      for (let i = 0; i < seg.length; i++)
+        for (let j = i + 1; j < seg.length; j++)
+          if ((seg[i][0] - seg[j][0]) * (seg[i][1] - seg[j][1]) < 0) count++;
+    }
+    return count;
+  };
+  let best = layers.map(l => [...l]), bestCount = crossings();
+  for (let pass = 0; pass < 8; pass++) {
+    const forward = pass % 2 === 0;
+    for (const l of forward ? layers : [...layers].reverse()) {
+      index();
+      for (const n of l) {
+        const near = forward ? n.inn : (next.get(n) || []);
+        n.key = near.length ? near.reduce((s, m) => s + m.pos, 0) / near.length : n.pos;
+      }
+      l.sort((x, y) => x.key - y.key);
+    }
+    const c = crossings();
+    if (c < bestCount) { bestCount = c; best = layers.map(l => [...l]); }
+  }
+  return { layers: best, chains };
+}
+
+// ---------- Drawing ----------
+function draw() {
+  const box = $('graph');
+  box.textContent = '';
+  if (!edges.length) {
+    box.innerHTML = '<div id="empty">Add an edge to see your DAG.</div>';
+    return;
+  }
+  const { layers, chains } = layout();
+  const longest = Math.max(...edges.flat().map(s => s.length));
+  const W = Math.max(96, longest * 9 + 28), H = 44, COL = W + 80, PAD = 30, TOP = 56;
+  const size = n => n.dummy ? 40 : 76;
+  const heights = layers.map(l => l.reduce((s, n) => s + size(n), 0));
+  const tallest = Math.max(...heights);
+  const width = PAD * 2 + (layers.length - 1) * COL + W;
+  const height = TOP + tallest + PAD;
+
+  const svg = el('svg', { xmlns: NS, width, height, viewBox: `0 0 ${width} ${height}`,
+    'font-family': 'system-ui, sans-serif' });
+  svg.style.minWidth = width * 0.6 + 'px';
+  el('rect', { width, height, fill: '#ffffff' }, svg);
+  const marker = el('marker', { id: 'arrow', viewBox: '0 0 10 10', refX: 9, refY: 5,
+    markerWidth: 8, markerHeight: 8, markerUnits: 'userSpaceOnUse', orient: 'auto' },
+    el('defs', {}, svg));
+  el('path', { d: 'M0 0L10 5L0 10z', fill: '#64748b' }, marker);
+
+  layers.forEach((l, i) => {
+    let y = TOP + (tallest - heights[i]) / 2;
+    for (const n of l) {
+      n.x = PAD + i * COL + W / 2;
+      n.y = y + size(n) / 2;
+      y += size(n);
+    }
+    el('text', { x: PAD + i * COL + W / 2, y: 28, 'text-anchor': 'middle', fill: '#64748b',
+      'font-size': 12, 'font-weight': 600 }, svg).textContent = 'STAGE ' + (i + 1);
+  });
+
+  for (const { a, b, chain } of chains) {
+    let x = chain[0].x + W / 2, y = chain[0].y, d = `M${x} ${y}`;
+    for (const n of chain.slice(1)) {
+      const tx = n.x - W / 2, mid = (x + tx) / 2;
+      d += `C${mid} ${y} ${mid} ${n.y} ${tx} ${n.y}`;
+      x = tx; y = n.y;
+      if (n.dummy) { x = n.x + W / 2; d += `L${x} ${y}`; }
+    }
+    const g = el('g', { class: 'edge' }, svg);
+    el('title', {}, g).textContent = `Click to remove ${a} → ${b}`;
+    el('path', { d, fill: 'none', stroke: 'transparent', 'stroke-width': 14 }, g);
+    el('path', { class: 'line', d, fill: 'none', stroke: '#94a3b8', 'stroke-width': 2,
+      'marker-end': 'url(#arrow)' }, g);
+    g.onclick = () => removeEdge(a, b);
+  }
+
+  layers.forEach((l, i) => l.filter(n => !n.dummy).forEach(n => {
+    el('rect', { x: n.x - W / 2, y: n.y - H / 2, width: W, height: H, rx: 12,
+      fill: COLORS[i % COLORS.length] }, svg);
+    el('text', { x: n.x, y: n.y + 5, 'text-anchor': 'middle', fill: '#ffffff',
+      'font-size': 14, 'font-weight': 600 }, svg).textContent = n.name;
+  }));
+  box.appendChild(svg);
+}
+
+function render(message = '') {
+  $('msg').textContent = message;
+  $('edges').textContent = '';
+  edges.forEach(([a, b]) => {
+    const chip = document.createElement('span');
+    chip.className = 'chip';
+    chip.textContent = `${a} → ${b}`;
+    const x = document.createElement('button');
+    x.textContent = '×';
+    x.title = 'Remove edge';
+    x.onclick = () => removeEdge(a, b);
+    chip.appendChild(x);
+    $('edges').appendChild(chip);
+  });
+  $('names').textContent = '';
+  new Set(edges.flat()).forEach(n => $('names').appendChild(new Option(n)));
+  $('download').disabled = !edges.length;
+  draw();
+}
+
+function removeEdge(a, b) {
+  const i = indexOfEdge(a, b);
+  if (i >= 0) edges.splice(i, 1);
+  render(i >= 0 ? '' : 'No such edge.');
+}
+
+// ---------- Controls ----------
+const inputs = () => [$('from').value.trim(), $('to').value.trim()];
+const reset = () => { $('form').reset(); $('from').focus(); };
+
+$('form').onsubmit = e => {
+  e.preventDefault();
+  const error = addEdge(...inputs());
+  render(error);
+  if (!error) reset();
+};
+$('remove').onclick = () => {
+  const [a, b] = inputs();
+  const found = indexOfEdge(a, b) >= 0;
+  removeEdge(a, b);
+  if (found) reset();
+};
+$('clear').onclick = () => { edges = []; reset(); render(); };
+$('sample').onclick = () => {
+  edges = [['Extract', 'Clean'], ['Extract', 'Validate'], ['Clean', 'Transform'],
+    ['Validate', 'Transform'], ['Transform', 'Load'], ['Transform', 'Train'],
+    ['Load', 'Report'], ['Train', 'Report'], ['Validate', 'Report']];
+  render();
+};
+
+$('download').onclick = () => {
+  const svg = $('graph').querySelector('svg');
+  if (!svg) return;
+  const w = +svg.getAttribute('width'), h = +svg.getAttribute('height');
+  const img = new Image();
+  img.onload = () => {
+    const scale = Math.min(2, 8000 / Math.max(w, h)); // sharp, within canvas limits
+    const canvas = document.createElement('canvas');
+    canvas.width = w * scale;
+    canvas.height = h * scale;
+    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+    const link = document.createElement('a');
+    link.download = 'dag.png';
+    link.href = canvas.toDataURL('image/png');
+    link.click();
+  };
+  img.src = 'data:image/svg+xml;charset=utf-8,' +
+    encodeURIComponent(new XMLSerializer().serializeToString(svg));
+};
+
+render();
+</script>
+</body>
+</html>
